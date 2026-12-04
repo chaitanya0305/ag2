@@ -8,6 +8,7 @@ from fast_depends.use import SerializerCls
 
 from ag2 import ToolResult
 from ag2.compact import CompactionSummary
+from ag2.config.bedrock.events import BedrockReasoningEvent
 from ag2.config.bedrock.mappers import convert_messages
 from ag2.events import (
     BaseEvent,
@@ -301,6 +302,40 @@ class TestRoleAlternation:
             {"role": "user", "content": [{"text": "Please continue."}]},
             {"role": "assistant", "content": [{"text": "continuing from before"}]},
         ]
+
+
+class TestReasoningReplay:
+    def test_reasoning_leads_the_tool_use_turn(self) -> None:
+        events = [
+            ModelRequest([TextInput("hi")]),
+            BedrockReasoningEvent(text="Let me look.", signature="sig-abc"),
+            _model_response_with_tool_call("{}"),
+            _matching_tool_result(),
+        ]
+
+        result = convert_messages(events, SerializerCls)
+
+        assert result[1] == {
+            "role": "assistant",
+            "content": [
+                {"reasoningContent": {"reasoningText": {"text": "Let me look.", "signature": "sig-abc"}}},
+                {"toolUse": {"toolUseId": "tc_1", "name": "list_items", "input": {}}},
+            ],
+        }
+
+    def test_redacted_reasoning_is_replayed_verbatim(self) -> None:
+        events = [
+            ModelRequest([TextInput("hi")]),
+            BedrockReasoningEvent(redacted_content=b"opaque"),
+            ModelResponse(message=ModelMessage("done")),
+        ]
+
+        result = convert_messages(events, SerializerCls)
+
+        assert result[1] == {
+            "role": "assistant",
+            "content": [{"reasoningContent": {"redactedContent": b"opaque"}}, {"text": "done"}],
+        }
 
 
 class TestOrphanFiltering:

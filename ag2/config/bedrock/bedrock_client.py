@@ -27,6 +27,7 @@ from ag2.events import (
 from ag2.response import ResponseProto
 from ag2.tools.schemas import ToolSchema
 
+from .events import BedrockReasoningEvent
 from .mappers import convert_messages, normalize_usage, response_proto_to_output_config, tool_to_api
 
 if TYPE_CHECKING:
@@ -185,10 +186,17 @@ class BedrockClient(LLMClient):
         text_parts: list[str] = []
         calls: list[ToolCallEvent] = []
         for block in content_blocks:
-            if (reasoning := block.get("reasoningContent")) and (
-                reasoning_text := (reasoning.get("reasoningText") or {}).get("text")
-            ):
-                await context.send(ModelReasoning(reasoning_text))
+            if reasoning := block.get("reasoningContent"):
+                reasoning_text = reasoning.get("reasoningText") or {}
+                if text := reasoning_text.get("text"):
+                    await context.send(ModelReasoning(text))
+                await context.send(
+                    BedrockReasoningEvent(
+                        text=reasoning_text.get("text"),
+                        signature=reasoning_text.get("signature"),
+                        redacted_content=reasoning.get("redactedContent"),
+                    )
+                )
 
             if text := block.get("text"):
                 text_parts.append(text)
@@ -230,6 +238,8 @@ class BedrockClient(LLMClient):
 
         # toolUse input arrives as partial JSON strings, accumulated by contentBlockIndex
         tool_accs: dict[int, dict[str, str]] = {}
+        # reasoningContent text, signature and redactedContent arrive as deltas, by contentBlockIndex
+        reasoning_accs: dict[int, dict[str, Any]] = {}
 
         async for event in stream:
             if block_start := event.get("contentBlockStart"):
@@ -245,8 +255,15 @@ class BedrockClient(LLMClient):
                 if text := delta.get("text"):
                     full_content += text
                     await context.send(ModelMessageChunk(text))
-                if (reasoning := delta.get("reasoningContent")) and (reasoning_text := reasoning.get("text")):
-                    await context.send(ModelReasoning(reasoning_text))
+                if reasoning := delta.get("reasoningContent"):
+                    reasoning_acc = reasoning_accs.setdefault(block_delta["contentBlockIndex"], {})
+                    if reasoning_text := reasoning.get("text"):
+                        reasoning_acc["text"] = reasoning_acc.get("text", "") + reasoning_text
+                        await context.send(ModelReasoning(reasoning_text))
+                    if signature := reasoning.get("signature"):
+                        reasoning_acc["signature"] = reasoning_acc.get("signature", "") + signature
+                    if redacted := reasoning.get("redactedContent"):
+                        reasoning_acc["redacted_content"] = reasoning_acc.get("redacted_content", b"") + redacted
                 if (tool_use := delta.get("toolUse")) and (
                     acc := tool_accs.get(block_delta["contentBlockIndex"])
                 ) is not None:
@@ -255,6 +272,8 @@ class BedrockClient(LLMClient):
             elif block_stop := event.get("contentBlockStop"):
                 if (acc := tool_accs.pop(block_stop["contentBlockIndex"], None)) is not None:
                     calls.append(ToolCallEvent(id=acc["id"], name=acc["name"], arguments=acc["arguments"] or "{}"))
+                if (reasoning_acc := reasoning_accs.pop(block_stop["contentBlockIndex"], None)) is not None:
+                    await context.send(BedrockReasoningEvent(**reasoning_acc))
 
             elif message_stop := event.get("messageStop"):
                 finish_reason = message_stop.get("stopReason")
@@ -263,6 +282,8 @@ class BedrockClient(LLMClient):
                 usage = normalize_usage(metadata.get("usage") or {})
 
         # Flush accumulators whose contentBlockStop never arrived
+        for reasoning_acc in reasoning_accs.values():
+            await context.send(BedrockReasoningEvent(**reasoning_acc))
         for acc in tool_accs.values():
             calls.append(ToolCallEvent(id=acc["id"], name=acc["name"], arguments=acc["arguments"] or "{}"))
 

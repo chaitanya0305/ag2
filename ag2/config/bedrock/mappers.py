@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 from fast_depends.library.serializer import SerializerProto
 
 from ag2.compact import CompactionSummary
+from ag2.config.bedrock.events import BedrockReasoningEvent
 from ag2.events import (
     BaseEvent,
     BinaryInput,
@@ -327,6 +328,11 @@ def convert_messages(
                 }
                 content.append({"toolUse": tool_use})
             _append_blocks(result, "assistant", content)
+
+        elif isinstance(message, BedrockReasoningEvent):
+            # Precedes the ModelResponse it belongs to; _append_blocks merges the two into one
+            # assistant turn, so the reasoning block leads the toolUse blocks as Converse requires.
+            _append_blocks(result, "assistant", [cast("ContentBlockTypeDef", message.to_block())])
 
         elif isinstance(message, ToolResultsEvent):
             tool_results: list[ContentBlockTypeDef] = []

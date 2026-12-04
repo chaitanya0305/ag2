@@ -6,6 +6,7 @@ import pytest
 from dirty_equals import IsPartialDict
 
 from ag2 import Agent
+from ag2.config.bedrock.events import BedrockReasoningEvent
 from ag2.events import (
     ModelMessage,
     ModelMessageChunk,
@@ -103,14 +104,29 @@ async def test_non_streaming_reply_preserves_text_parts(bedrock: FakeBedrock) ->
 async def test_non_streaming_reasoning_content(bedrock: FakeBedrock) -> None:
     bedrock.response = make_converse_response(
         content=[
-            {"reasoningContent": {"reasoningText": {"text": "thinking..."}}},
+            {"reasoningContent": {"reasoningText": {"text": "thinking...", "signature": "sig-abc"}}},
             {"text": "done"},
         ],
     )
 
     _, events = await ask(bedrock.config())
 
-    assert events == [ModelReasoning("thinking..."), ModelMessage("done")]
+    assert events == [
+        ModelReasoning("thinking..."),
+        BedrockReasoningEvent(text="thinking...", signature="sig-abc"),
+        ModelMessage("done"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_non_streaming_redacted_reasoning_is_recorded(bedrock: FakeBedrock) -> None:
+    bedrock.response = make_converse_response(
+        content=[{"reasoningContent": {"redactedContent": "b3BhcXVl"}}, {"text": "done"}],
+    )
+
+    _, events = await ask(bedrock.config())
+
+    assert events == [BedrockReasoningEvent(redacted_content=b"opaque"), ModelMessage("done")]
 
 
 @pytest.mark.asyncio
@@ -179,13 +195,22 @@ class TestStreaming:
 
     async def test_reasoning_delta(self, bedrock: FakeBedrock) -> None:
         bedrock.stream_events = [
-            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "hmm"}}}),
+            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "hmm, "}}}),
+            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "okay"}}}),
+            ("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "sig-abc"}}}),
+            ("contentBlockStop", {"contentBlockIndex": 0}),
             ("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"text": "answer"}}),
         ]
 
         _, events = await ask(bedrock.config(streaming=True))
 
-        assert events == [ModelReasoning("hmm"), ModelMessageChunk("answer"), ModelMessage("answer")]
+        assert events == [
+            ModelReasoning("hmm, "),
+            ModelReasoning("okay"),
+            BedrockReasoningEvent(text="hmm, okay", signature="sig-abc"),
+            ModelMessageChunk("answer"),
+            ModelMessage("answer"),
+        ]
 
     async def test_missing_metadata_yields_empty_usage(self, bedrock: FakeBedrock) -> None:
         bedrock.stream_events = [
